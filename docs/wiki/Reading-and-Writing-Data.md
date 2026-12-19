@@ -95,8 +95,10 @@ result = lf.filter(
   are read from the `IN` filter you push down.
 - `by_range(column, every=)` — fixed-width numeric buckets over the pushed-down range.
 
-How many slices run at once is capped by a process-wide SQL connection budget
-(`POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS`; default `min(pl.thread_pool_size(), 8)` — a modest 8 on a
+How many slices run at once is capped by a SQL connection budget that is scoped per server
+(the host is read from the connection string's `SERVER`, `Host` or `Data Source`, or its `DSN`, so
+scans of different servers never compete, while concurrent scans of the same server share one budget;
+`POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS` sets the per-server default; default `min(pl.thread_pool_size(), 8)` — a modest 8 on a
 normal machine, self-throttling to 1 in fan-out clusters that pin `POLARS_MAX_THREADS=1`, since
 these reads are IO-bound and the cap is a connection budget, not the CPU thread pool); pass
 `max_concurrency=` to throttle below it on a busy server. Partitioning is fully opt-in — with no

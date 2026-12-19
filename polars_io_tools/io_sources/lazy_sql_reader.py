@@ -1,4 +1,5 @@
 import concurrent.futures
+import hashlib
 import logging
 import os
 import queue
@@ -31,20 +32,118 @@ __all__ = ("scan_db",)
 # Configure logging
 log = logging.getLogger(__name__)
 
-# Process-wide budget for concurrent SQL connections. Partition reads are IO-bound (each worker
+# Per-server budget for concurrent SQL connections. Partition reads are IO-bound (each worker
 # is mostly blocked on the database), so the right cap is an IO connection budget, not the CPU
 # compute pool. Tune with `POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS`; when unset the default is
 # `min(pl.thread_pool_size(), 8)` -- a modest 8 on a normal machine, but self-throttling to 1 in
 # fan-out clusters that pin `POLARS_MAX_THREADS=1` per worker (where the real risk is N workers x
 # N connections). This treats `POLARS_MAX_THREADS` only as a downward ceiling / "be gentle"
-# signal, not as a compute-sizing driver. The shared executor is the global governor so
-# concurrent scans cannot collectively oversubscribe. The budget is parsed lazily (on first
-# parallel use) so a malformed value fails there, naming the variable, rather than breaking
-# `import polars_io_tools` for everyone -- including users who never touch `scan_db`.
+# signal, not as a compute-sizing driver.
+#
+# The budget is scoped *per server* (derived from the connection string, see `_server_key`): each
+# distinct server gets its own executor of that size, shared by every `scan_db` call that targets
+# it. Concurrent scans of the same server therefore cannot collectively oversubscribe it, while a
+# slow or overloaded server cannot starve reads from a different one. The budget is parsed lazily
+# (on first parallel use) so a malformed value fails there, naming the variable, rather than
+# breaking `import polars_io_tools` for everyone -- including users who never touch `scan_db`.
 _SQL_CONNECTIONS_ENV = "POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS"
-_SQL_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_SQL_EXECUTORS: dict[str, concurrent.futures.ThreadPoolExecutor] = {}
 _SQL_CONNECTION_BUDGET: int | None = None
 _SQL_EXECUTOR_LOCK = threading.Lock()
+
+# ODBC connection-string keys that carry the server/host, in priority order. Which one a driver
+# uses varies (SQL Server: SERVER / Address / Network Address; PostgreSQL: Host / Server;
+# generic ODBC: Data Source). Keys are matched case-insensitively with surrounding whitespace
+# ignored.
+_SERVER_KEYS = ("server", "host", "data source", "address", "network address")
+# Network-protocol prefixes SQL Server allows in front of the host (``tcp:host``).
+_SERVER_PREFIXES = ("tcp:", "np:", "lpc:", "admin:")
+# Keys whose values are credentials; they are never part of a server key.
+_CREDENTIAL_KEYS = ("pwd", "password", "uid", "user", "user id", "username")
+
+
+def _parse_odbc_connection_string(conn_string: str) -> dict[str, str]:
+    """Split an ODBC connection string into a ``{lower-cased key: value}`` mapping.
+
+    Handles ``;``-separated ``key=value`` pairs, and ``{...}`` braced values that may contain
+    ``;`` (with ``}}`` as an escaped closing brace). Malformed fragments are skipped.
+    """
+    pairs: dict[str, str] = {}
+    i, n = 0, len(conn_string)
+    while i < n:
+        eq = conn_string.find("=", i)
+        if eq == -1:
+            break
+        semi = conn_string.find(";", i)
+        if 0 <= semi < eq:  # fragment without "=": skip it
+            i = semi + 1
+            continue
+        key = conn_string[i:eq].strip().lower()
+        i = eq + 1
+        while i < n and conn_string[i] == " ":
+            i += 1
+        if i < n and conn_string[i] == "{":
+            i += 1
+            value_chars: list[str] = []
+            while i < n:
+                if conn_string[i] == "}":
+                    if i + 1 < n and conn_string[i + 1] == "}":
+                        value_chars.append("}")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                value_chars.append(conn_string[i])
+                i += 1
+            value = "".join(value_chars)
+            semi = conn_string.find(";", i)
+            i = n if semi == -1 else semi + 1
+        else:
+            semi = conn_string.find(";", i)
+            end = n if semi == -1 else semi
+            value = conn_string[i:end].strip()
+            i = end + 1
+        if key and key not in pairs:
+            pairs[key] = value
+    return pairs
+
+
+def _normalize_server(value: str) -> str:
+    """Normalize a host so that equivalent spellings share a budget.
+
+    Strips a ``tcp:``/``np:``/... prefix and any ``,port`` suffix, lower-cases, and keeps a
+    ``host\\instance`` suffix. Normalizing toward *merging* is deliberate: over-merging only makes
+    two connections share a budget (the safe direction), whereas over-splitting would over-permit.
+    """
+    server = value.strip().lower()
+    for prefix in _SERVER_PREFIXES:
+        if server.startswith(prefix):
+            server = server[len(prefix) :]
+            break
+    return server.split(",", 1)[0].strip()
+
+
+def _server_key(conn_string: str) -> str:
+    """Return the key identifying which server a connection string talks to.
+
+    Connections with the same key share one connection budget. The key never contains credentials.
+    """
+    pairs = _parse_odbc_connection_string(conn_string)
+    for key in _SERVER_KEYS:
+        server = _normalize_server(pairs.get(key, ""))
+        if server:
+            return f"server:{server}"
+    # A DSN hides the real host in odbc.ini; connections through the same DSN do share a server,
+    # so key by the DSN name.
+    dsn = pairs.get("dsn", "").strip().lower()
+    if dsn:
+        return f"dsn:{dsn}"
+    # No server could be identified: fall back to a per-connection-string bucket. Conservative
+    # (it only ever shares a budget with identical strings) but safe. Credentials are dropped
+    # first so they never end up in the key.
+    safe = ";".join(f"{k}={v}" for k, v in sorted(pairs.items()) if k not in _CREDENTIAL_KEYS)
+    digest = hashlib.sha256((safe or conn_string).encode("utf-8")).hexdigest()[:16]
+    return f"conn:{digest}"
 
 
 def _resolve_sql_connection_budget() -> int:
@@ -60,18 +159,23 @@ def _resolve_sql_connection_budget() -> int:
     return value
 
 
-def _get_sql_executor() -> tuple[concurrent.futures.ThreadPoolExecutor, int]:
-    """Return the shared SQL thread pool and its connection budget (``k``).
+def _get_sql_executor(connection: str) -> tuple[concurrent.futures.ThreadPoolExecutor, int]:
+    """Return the SQL thread pool for ``connection``'s server and its connection budget (``k``).
 
-    Both are created together under the lock so the pool size and the per-scan concurrency cap
-    are always the same authoritative number.
+    There is one pool per server (see ``_server_key``), shared by every scan of that server. The
+    pool and the per-scan concurrency cap come from the same authoritative number, and both are
+    created under the lock.
     """
-    global _SQL_EXECUTOR, _SQL_CONNECTION_BUDGET
+    global _SQL_CONNECTION_BUDGET
+    key = _server_key(connection)
     with _SQL_EXECUTOR_LOCK:
-        if _SQL_EXECUTOR is None:
+        if _SQL_CONNECTION_BUDGET is None:
             _SQL_CONNECTION_BUDGET = _resolve_sql_connection_budget()
-            _SQL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=_SQL_CONNECTION_BUDGET)
-        return _SQL_EXECUTOR, _SQL_CONNECTION_BUDGET
+        executor = _SQL_EXECUTORS.get(key)
+        if executor is None:
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=_SQL_CONNECTION_BUDGET, thread_name_prefix="polars-io-tools-sql")
+            _SQL_EXECUTORS[key] = executor
+        return executor, _SQL_CONNECTION_BUDGET
 
 
 # How long a producer/consumer blocks on a full/empty queue before re-checking the ``stop`` event
@@ -280,10 +384,12 @@ def scan_db(
         max_partitions (int, default 512): Guardrail -- if partitioning would produce more than this \
             many slices, raise (raise this limit or coarsen the partitions).
         max_concurrency (int | None, default None): Optional cap on the number of partitions pulled \
-            simultaneously. Hard-capped at the process-wide SQL connection budget \
+            simultaneously. Hard-capped at the SQL connection budget of the *server* in ``connection`` \
             (``POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS``; default ``min(pl.thread_pool_size(), 8)``, which \
-            self-throttles in fan-out clusters that pin ``POLARS_MAX_THREADS=1``). Use it to throttle \
-            *below* that on a shared server. None means use the full budget.
+            self-throttles in fan-out clusters that pin ``POLARS_MAX_THREADS=1``). The budget is per \
+            server, taken from the connection string's ``SERVER``/``Host``/``Data Source`` (or ``DSN``): \
+            scans of different servers do not compete, while concurrent scans of the same server \
+            share it. Use it to throttle *below* that on a shared server. None means use the full budget.
         description: Optional free-form description of this source instance, attached to its OpenTelemetry span (``explain_detail``).
         **kwargs: Additional arguments for the database connector
 
@@ -502,7 +608,7 @@ def scan_db(
             # slice's batches into a bounded queue (never a whole-slice list), so peak memory is a
             # small constant x k x batch_size, independent of row count. `k` and the pool size come
             # from one authoritative budget.
-            executor, budget = _get_sql_executor()
+            executor, budget = _get_sql_executor(conn_string)
             k = budget if max_concurrency is None else max(1, min(max_concurrency, budget))
             stop = threading.Event()
 

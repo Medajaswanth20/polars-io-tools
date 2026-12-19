@@ -8,6 +8,7 @@ The translation of filters to SQL is tested in ``test_sql_utils.py``.
 import concurrent.futures
 import logging
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import KW_ONLY, dataclass
 from datetime import date, datetime
@@ -883,7 +884,7 @@ def test_generator_partitions_are_reusable():
 @pytest.fixture
 def pool(monkeypatch):
     workers = concurrent.futures.ThreadPoolExecutor(max_workers=3)
-    monkeypatch.setattr(lazy_sql_reader, "_get_sql_executor", lambda: (workers, 3))
+    monkeypatch.setattr(lazy_sql_reader, "_get_sql_executor", lambda connection: (workers, 3))
     yield workers
     workers.shutdown(wait=True)
 
@@ -1018,7 +1019,7 @@ def test_partial_submission_failure_does_not_leak_workers(fake_database, monkeyp
                 raise RuntimeError("submit boom")
             return real_pool.submit(*args, **kwargs)
 
-    monkeypatch.setattr(lazy_sql_reader, "_get_sql_executor", lambda: (FlakyExecutor(), 3))
+    monkeypatch.setattr(lazy_sql_reader, "_get_sql_executor", lambda connection: (FlakyExecutor(), 3))
     try:
         with pytest.raises((RuntimeError, pl.exceptions.ComputeError), match="submit boom"):
             scan_db(_ALL_BOND_HOLIDAYS, partitions=cpl.by_value("country_code", _ONE_COUNTRY_PER_PARTITION)).collect()
@@ -1132,3 +1133,104 @@ def test_partition_guard_ast_detection(dialect_query, case: PartitionGuardCase):
     parsed = parse_one(case.query, dialect=dialect_query)
     assert lazy_sql_reader._partition_unsafe_clause(parsed) == case.unsafe
     assert lazy_sql_reader._has_top_level_order(parsed) == case.order
+
+
+@dataclass(frozen=True)
+class ServerKeyCase:
+    """A connection string and the server key it should map to."""
+
+    id: str
+    _: KW_ONLY
+    connection: str
+    key: str
+
+
+@pytest.mark.parametrize(
+    "case",
+    as_params(
+        [
+            ServerKeyCase(
+                "sqlserver_server", connection="Driver={ODBC Driver 18 for SQL Server};Server=db1;Database=x;UID=a;PWD=b", key="server:db1"
+            ),
+            ServerKeyCase("key_case_and_spaces", connection="driver=x; SERVER = DB1 ;uid=a", key="server:db1"),
+            ServerKeyCase("tcp_prefix", connection="Server=tcp:DB1;Database=x", key="server:db1"),
+            ServerKeyCase("np_prefix", connection="Server=np:db1", key="server:db1"),
+            ServerKeyCase("comma_port", connection="Server=db1,1433;Database=x", key="server:db1"),
+            ServerKeyCase("prefix_and_port", connection="Server=tcp:Db1.Example.com,1433", key="server:db1.example.com"),
+            ServerKeyCase("named_instance", connection="Server=DB1\\SQLEXPRESS,1433", key="server:db1\\sqlexpress"),
+            ServerKeyCase("postgres_host", connection="Driver={PostgreSQL Unicode};Host=pg1;Port=5432;Database=x", key="server:pg1"),
+            ServerKeyCase("data_source", connection="Driver=x;Data Source=ds1", key="server:ds1"),
+            ServerKeyCase("address", connection="Driver=x;Address=addr1", key="server:addr1"),
+            ServerKeyCase("network_address", connection="Driver=x;Network Address=net1", key="server:net1"),
+            ServerKeyCase("braced_value_with_semicolon", connection="Driver={A;B};Server=db1;PWD={se;cret}", key="server:db1"),
+            ServerKeyCase("escaped_brace_in_password", connection="Server=db1;PWD={a}}b;c}", key="server:db1"),
+            ServerKeyCase("dsn_only", connection="DSN=MyDsn;UID=a;PWD=b", key="dsn:mydsn"),
+            ServerKeyCase("server_beats_dsn", connection="DSN=MyDsn;Server=db1", key="server:db1"),
+        ]
+    ),
+)
+def test_server_key(case: ServerKeyCase):
+    assert lazy_sql_reader._server_key(case.connection) == case.key
+
+
+def test_server_key_ignores_credentials_and_port_but_separates_servers():
+    same = [
+        "Server=db1;UID=a;PWD=one",
+        "Server=db1,1433;UID=b;PWD=two",
+        "server=TCP:DB1;Database=other",
+    ]
+    assert len({lazy_sql_reader._server_key(c) for c in same}) == 1
+    assert lazy_sql_reader._server_key("Server=db1") != lazy_sql_reader._server_key("Server=db2")
+
+
+def test_server_key_falls_back_to_credential_free_bucket():
+    """With no recognizable server the key is a hash that depends on the connection, never on its password."""
+    a = lazy_sql_reader._server_key("Driver=x;Database=d;UID=a;PWD=secret1")
+    b = lazy_sql_reader._server_key("Driver=x;Database=d;UID=a;PWD=secret2")
+    other = lazy_sql_reader._server_key("Driver=x;Database=other;UID=a;PWD=secret1")
+    assert a.startswith("conn:")
+    assert a == b  # credentials are not part of the key
+    assert a != other
+    assert "secret" not in a
+
+
+@pytest.fixture
+def fresh_executors(monkeypatch):
+    """Isolate the per-server executor registry so tests neither see nor leak pools."""
+    registry: dict = {}
+    monkeypatch.setattr(lazy_sql_reader, "_SQL_EXECUTORS", registry)
+    monkeypatch.setattr(lazy_sql_reader, "_SQL_CONNECTION_BUDGET", None)
+    monkeypatch.setenv("POLARS_IO_TOOLS_MAX_SQL_CONNECTIONS", "2")
+    yield registry
+    for executor in registry.values():
+        executor.shutdown(wait=True)
+
+
+def test_connection_budget_is_per_server(fresh_executors):
+    a1, budget = lazy_sql_reader._get_sql_executor("Server=A;UID=u;PWD=p")
+    a2, _ = lazy_sql_reader._get_sql_executor("Server=tcp:a,1433;UID=other;PWD=q")
+    b, _ = lazy_sql_reader._get_sql_executor("Server=B")
+    assert budget == 2
+    assert a1 is a2  # the same server shares one budget, however it is spelled
+    assert a1 is not b  # a different server gets an independent budget
+    assert len(fresh_executors) == 2
+
+
+def test_busy_server_does_not_starve_another(fresh_executors):
+    """Saturating server A's whole budget must not delay work on server B."""
+    a, budget = lazy_sql_reader._get_sql_executor("Server=A")
+    b, _ = lazy_sql_reader._get_sql_executor("Server=B")
+    release = threading.Event()
+    started = threading.Barrier(budget + 1)
+
+    def hold():
+        started.wait(timeout=10)
+        release.wait(timeout=10)
+
+    blockers = [a.submit(hold) for _ in range(budget)]
+    try:
+        started.wait(timeout=10)  # every slot of A is now occupied
+        assert b.submit(lambda: "ok").result(timeout=5) == "ok"
+    finally:
+        release.set()
+        concurrent.futures.wait(blockers)
